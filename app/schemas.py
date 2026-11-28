@@ -59,8 +59,12 @@ class GCRunResponse(BaseModel):
 
 class StatsResponse(BaseModel):
     block_count: int
+    capacity: int
+    capacity_bytes: int
+    template_block_count: int
     block_size: int
     blocks: dict
+    removed_blocks: int = 0
     active_gen: int
     chunks: dict
     differential_bytes: int
@@ -73,3 +77,32 @@ class HealthResponse(BaseModel):
     block_count: int
     block_size: int
     gc_running: bool
+    capacity: Optional[int] = None
+    shrink_running: bool = False
+
+
+class CapacityResponse(BaseModel):
+    capacity: int
+    capacity_bytes: int
+    block_size: int
+    template_block_count: int
+    template_size: int
+    shrink_running: bool
+
+
+class ResizeRequest(BaseModel):
+    capacity: int = Field(
+        ..., gt=0, description="new committed capacity, in 4 KiB blocks"
+    )
+
+
+class ShrinkRunResponse(BaseModel):
+    run_id: Optional[int]
+    state: str
+    target_capacity: int
+    cursor: int
+    bad_block: Optional[int]
+    check_token: int
+    error: Optional[str]
+    created_at: float
+    updated_at: float

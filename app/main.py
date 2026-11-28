@@ -19,9 +19,12 @@ from . import config
 from .schemas import (
     BatchResponse,
     BlockAction,
+    CapacityResponse,
     GCRunResponse,
     HealthResponse,
     ReadResponse,
+    ResizeRequest,
+    ShrinkRunResponse,
     StatsResponse,
     StatusResponse,
 )
@@ -33,6 +36,8 @@ from .storage import (
     GCConflict,
     BlockOutOfRange,
     NotFound,
+    ShrinkConflict,
+    ShrinkRejected,
 )
 
 @contextlib.asynccontextmanager
@@ -68,7 +73,7 @@ store: DiskStore | None = None
 # ---------------------------------------------------------------- error map
 @app.exception_handler(DiskError)
 async def _disk_error_handler(_request: Request, exc: DiskError) -> JSONResponse:
-    if isinstance(exc, GCConflict):
+    if isinstance(exc, (GCConflict, ShrinkConflict)):
         status = 409
     elif isinstance(exc, (BlockOutOfRange, NotFound)):
         status = 404
@@ -76,9 +81,14 @@ async def _disk_error_handler(_request: Request, exc: DiskError) -> JSONResponse
         status = 400
     else:
         status = 500
-    return JSONResponse(
-        status_code=status, content={"error": type(exc).__name__, "detail": str(exc)}
-    )
+    content = {"error": type(exc).__name__, "detail": str(exc)}
+    if isinstance(exc, ShrinkRejected):
+        # 409 Conflict: the tail still holds data the guest would read, so
+        # the capacity must stay unchanged. One offending block is reported.
+        status = 409
+        content["block_index"] = exc.block_index
+        content["requested_capacity"] = exc.requested_capacity
+    return JSONResponse(status_code=status, content=content)
 
 
 async def _read_limited_body(request: Request) -> bytes:
@@ -99,12 +109,100 @@ def health() -> HealthResponse:
         block_count=store.block_count,
         block_size=BLOCK_SIZE,
         gc_running=store.gc_running(),
+        capacity=store.capacity,
+        shrink_running=store.shrink_running(),
     )
 
 
 @app.get("/v1/stats", response_model=StatsResponse, tags=["meta"])
 def get_stats() -> StatsResponse:
     return StatsResponse(**store.stats())
+
+
+# ------------------------------------------------------------- capacity API
+@app.get("/v1/capacity", response_model=CapacityResponse, tags=["capacity"])
+def get_capacity() -> CapacityResponse:
+    """Committed guest-visible capacity (4 KiB blocks and raw bytes).
+
+    Every block endpoint is bounded by this committed capacity; the value
+    survives restarts and only changes when a resize/shrink actually commits.
+    """
+    return CapacityResponse(**store.capacity_info())
+
+
+@app.post("/v1/capacity", response_model=CapacityResponse, tags=["capacity"])
+def post_capacity(payload: ResizeRequest) -> CapacityResponse:
+    """Synchronously resize the disk to ``capacity`` 4 KiB blocks.
+
+    Grows commit immediately; the grown range reads zero by default, and a
+    range re-grown after being shrunk reads zero as well -- no per-block
+    zeroing or registration is needed.  A shrink is allowed only when every
+    tail block the guest would still read is all-zero; otherwise the request
+    fails with HTTP 409 and one offending ``block_index``, and the capacity is
+    left unchanged.
+    """
+    return CapacityResponse(**store.resize(payload.capacity))
+
+
+# Explicit verb-named aliases for callers that prefer them; same semantics.
+@app.put("/v1/capacity", response_model=CapacityResponse, tags=["capacity"])
+def put_capacity(payload: ResizeRequest) -> CapacityResponse:
+    return CapacityResponse(**store.resize(payload.capacity))
+
+
+@app.post("/v1/capacity/resize", response_model=CapacityResponse, tags=["capacity"])
+def resize_capacity(payload: ResizeRequest) -> CapacityResponse:
+    return CapacityResponse(**store.resize(payload.capacity))
+
+
+@app.post("/v1/shrink/start", response_model=ShrinkRunResponse, tags=["capacity"])
+def shrink_start(payload: ResizeRequest) -> ShrinkRunResponse:
+    """Start a two-phase shrink: background tail verification, then commit.
+
+    While verification runs, the guest keeps reading, writing and discarding
+    at the original capacity.  Writes inside the retained area never restart
+    the check; writes/discards inside the tail invalidate it and restart the
+    scan.  Follow with ``POST /v1/shrink/runs/{id}/commit`` once the run is
+    ``done``; commit performs an authoritative final tail check and still
+    rejects (HTTP 409 with a block index) if any tail block is non-zero.
+    """
+    return ShrinkRunResponse(**store.start_shrink(payload.capacity))
+
+
+@app.get("/v1/shrink/runs", response_model=list[ShrinkRunResponse], tags=["capacity"])
+def shrink_list(limit: int = 20) -> list[ShrinkRunResponse]:
+    return [ShrinkRunResponse(**r) for r in store.list_shrink_runs(limit)]
+
+
+@app.get(
+    "/v1/shrink/runs/{run_id}", response_model=ShrinkRunResponse, tags=["capacity"]
+)
+def shrink_get(run_id: int) -> ShrinkRunResponse:
+    run = store.get_shrink_run(run_id)
+    if run is None:
+        raise NotFound(f"shrink run {run_id} not found")
+    return ShrinkRunResponse(**run)
+
+
+@app.post(
+    "/v1/shrink/runs/{run_id}/commit",
+    response_model=ShrinkRunResponse,
+    tags=["capacity"],
+)
+def shrink_commit(run_id: int) -> ShrinkRunResponse:
+    """Commit a verified shrink; rejects with a block index if the tail is dirty."""
+    return ShrinkRunResponse(**store.commit_shrink(run_id))
+
+
+@app.post(
+    "/v1/shrink/runs/{run_id}/retry",
+    response_model=ShrinkRunResponse,
+    tags=["capacity"],
+)
+def shrink_retry(run_id: int) -> ShrinkRunResponse:
+    """Retry a failed shrink verification from the start of the tail."""
+    run = store.retry_shrink(run_id)
+    return ShrinkRunResponse(**run)
 
 
 # -------------------------------------------------------------- raw blocks
